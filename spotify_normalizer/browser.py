@@ -11,7 +11,8 @@ from zipfile import ZipFile
 import json
 
 from . import __version__
-from .analysis import annual_rows, choose_model, cutoff_label, in_cohort, raw_rankings
+from .advanced import model_diagnostics
+from .analysis import annual_rows, choose_model, cutoff_label, in_cohort, raw_rankings, split_development
 from .core import DAY, Config, Periods, complete, digest, group_tracks, read_mapping, reporting_cohort, year_boundary
 from .io import ingest_sources
 from .model import Predictor, evaluation_rows, score
@@ -123,6 +124,7 @@ class BrowserSession:
                 self.discovered, periods, config, early_end, model_gaps, plan["training"], progress
             )
         validation = None
+        diagnostics = None
         benchmarks = []
         if cutoff != 32:
             cutoff_date = date(year, 12, cutoff).isoformat()
@@ -158,6 +160,15 @@ class BrowserSession:
             status = "validated" if passed else "provisional"
             if not passed:
                 warnings.append("The historical validation is incomplete or did not meet the engine’s accuracy targets.")
+            _, _, development = split_development(self.discovered, periods, config, early_end, model_gaps, plan["training"])
+            predictors = [model, linear, next(predictor for predictor in baselines if predictor.name == "raw")]
+            diagnostics = dict(
+                validation=model_diagnostics(observed, predictors, config.lifecycle_days,
+                    lambda i, count: progress(f"Measuring validation accuracy ({i} of {count})")),
+                development=model_diagnostics(development, predictors, config.lifecycle_days,
+                    lambda i, count: progress(f"Measuring development accuracy ({i} of {count})")),
+                minimumDays=32 - cutoff, provisionalCutoff=not any(row["meets_tolerances"] for row in cutoffs),
+            )
         if year not in self.summary["fullYears"]:
             warnings.append("The selected year is incomplete in this export.")
             if status == "validated":
@@ -205,6 +216,7 @@ class BrowserSession:
             "nov": discovery_points(early_review, by_id, early_end, zone),
             "annual": discovery_points(review, by_id, observation_end, zone),
         }
+        visualizations["diagnostics"] = diagnostics
         self.explorer_windows = {
             "nov": (early_end, early_raw, early_review),
             "annual": (observation_end, raw, review),
