@@ -6,6 +6,7 @@ from datetime import date, timedelta
 
 from .advanced import clock_by_year, concentration_by_year
 from .core import DAY, complete, year_boundary
+from .exploratory import DORMANCY_DAYS, classify_transitions
 
 INITIAL_WINDOWS = (7, 14, 30, 60)
 
@@ -59,6 +60,10 @@ def visualization_data(tracks, year, end, zone, coverage_start, gaps, full_years
     historical, calendar = [], []
     track_activity, artist_activity = defaultdict(dict), defaultdict(lambda: defaultdict(lambda: [0, 0]))
     clock = defaultdict(lambda: [0, 0, 0])
+    artist_tracks, artist_days = defaultdict(set), defaultdict(set)
+    gaps_end = [finish for _, finish in gaps]
+    discoveries = defaultdict(int)
+    transitions = {days: defaultdict(lambda: [0, 0]) for days in DORMANCY_DAYS}
     for track in tracks:
         events = events_before(track, end)
         if not events:
@@ -67,6 +72,7 @@ def visualization_data(tracks, year, end, zone, coverage_start, gaps, full_years
         year_discovered = discovery.astimezone(zone).year if discovery else None
         yearly = defaultdict(lambda: [0, 0])
         discovery_seen = False
+        play_times = []
         for event in events:
             timestamp = event["playback_end_utc"]
             age = (timestamp - discovery) / DAY if discovery else -1
@@ -85,16 +91,28 @@ def visualization_data(tracks, year, end, zone, coverage_start, gaps, full_years
             if event["is_trackplay"] and not discovery_seen:
                 clock_cell[2] += 1
                 discovery_seen = True
+            if event["is_trackplay"]:
+                play_times.append(timestamp)
             if event["artist"]:
                 for period in (event["reporting_year"], "all"):
                     artist_values = artist_activity[period][event["artist"]]
                     artist_values[0] += event["is_trackplay"]
                     artist_values[1] += event["ms_played"]
+                    if event["is_trackplay"]:
+                        key = period, event["artist"]
+                        artist_tracks[key].add(track.id)
+                        artist_days[key].add(event["reporting_date"])
         for period, values in yearly.items():
             track_activity[period][track.id] = values
         track_activity["all"][track.id] = [sum(p[0] for p in yearly.values()), sum(p[1] for p in yearly.values())]
         if not discovery:
             continue
+        for days, kind, instant in classify_transitions(play_times, end, gaps, gaps_end):
+            month = month_start(instant.astimezone(zone).date())
+            if kind:
+                transitions[days][month][kind - 1] += 1
+            else:
+                discoveries[month] += 1
         identity = point_identity(track, end, zone)
         current = active_window(events_before(track, end, start))
         if current:
@@ -113,7 +131,10 @@ def visualization_data(tracks, year, end, zone, coverage_start, gaps, full_years
             first_year = events_before(track, discovery + 365 * DAY, discovery)
             amounts = [track.metrics(discovery, discovery + window * DAY)[0] for window in INITIAL_WINDOWS]
             last = next(event["playback_end_utc"] for event in reversed(first_year) if event["is_trackplay"])
-            historical.append(dict(**identity, **active_window(first_year), initial=amounts, span=(last - discovery) / DAY))
+            second = ((play_times[1] - discovery) / DAY
+                      if len(play_times) > 1 and play_times[1] < discovery + 365 * DAY else None)
+            historical.append(dict(**identity, **active_window(first_year), initial=amounts,
+                                   span=(last - discovery) / DAY, secondPlay=second))
 
     periods = []
     month = month_start(first_date)
@@ -124,13 +145,21 @@ def visualization_data(tracks, year, end, zone, coverage_start, gaps, full_years
             a < finish and b >= month for a, b in gap_dates
         )
         activity = months.get(month, None if incomplete else [[0, 0] for _ in range(6)])
-        periods.append(dict(month=month.isoformat()[:7], activity=activity, incomplete=incomplete))
+        periods.append(dict(month=month.isoformat()[:7], activity=activity, incomplete=incomplete,
+                            discoveries=discoveries[month], transitions=[transitions[days].get(month, [0, 0])
+                                                                         for days in DORMANCY_DAYS]))
         month = finish
     return dict(historical=historical, calendar=calendar, months=periods,
                 years=list(range(first_date.year, year + 1)), completeYears=full_years,
                 firstObservedThrough=first_observed_through,
                 concentration=concentration_by_year(track_activity, artist_activity),
                 clock=clock_by_year(clock, coverage_start, end, zone, gaps),
+                artistLoyalty={
+                    period: [
+                        [artist, plays, duration, len(artist_tracks[period, artist]), len(artist_days[period, artist])]
+                        for artist, (plays, duration) in stats.items() if plays
+                    ] for period, stats in artist_activity.items()
+                },
                 retention=[
                     [dict(discovery=discovery_year, listening=listening_year, size=size,
                           played=retention[i].get((discovery_year, listening_year), (0, 0, 0))[0],

@@ -31,11 +31,16 @@ class VisualizationTests(TestCase):
         data = visualization_data(self.tracks.values(), 2024, self.end, self.zone, self.start, [],
                                   [2022, 2023, 2024], {"washout": 2022})
         favorite = next(row for row in data["historical"] if row["track"] == "Favorite")
+        self.assertEqual(favorite["secondPlay"], 7)
+        once = next(row for row in data["historical"] if row["track"] == "Once")
+        self.assertIsNone(once["secondPlay"])
         self.assertEqual(favorite["initial"], [1, 2, 2, 2])
         self.assertEqual((favorite["plays"], favorite["days"]), (2, 2))
         self.assertFalse(any(row["track"] == "New" for row in data["historical"]))
         current = next(row for row in data["calendar"] if row["track"] == "Favorite")
         self.assertEqual((current["plays"], current["days"]), (1, 1))
+        artist = data["artistLoyalty"].get(2024, [])
+        self.assertEqual(artist, [])
 
     def test_retention_population_and_playback_age_reconcile(self):
         data = visualization_data(self.tracks.values(), 2024, self.end, self.zone, self.start, [],
