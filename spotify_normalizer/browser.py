@@ -11,15 +11,18 @@ from zipfile import ZipFile
 import json
 
 from . import __version__
-from .analysis import annual_rows, choose_model, cutoff_label, in_cohort, raw_rankings
-from .core import Config, Periods, complete, digest, group_tracks, read_mapping, reporting_cohort, year_boundary
+from .advanced import model_diagnostics
+from .analysis import annual_rows, choose_model, cutoff_label, in_cohort, raw_rankings, split_development
+from .core import DAY, Config, Periods, complete, digest, group_tracks, read_mapping, reporting_cohort, year_boundary
 from .io import ingest_sources
 from .model import Predictor, evaluation_rows, score
+from .visualizations import discovery_points, track_history, visualization_data
 
 MAX_BYTES = 256 * 1024 * 1024
 MAX_FILES = 512
 TOP_LIMIT = 100
 RANK_GAIN_LIMIT = 10
+RANK_GAIN_MIN_DAYS = 6
 
 
 def reporting_plan(year, full_years):
@@ -111,7 +114,6 @@ class BrowserSession:
         model, curves, cutoff = None, [], 32
         reason = "Personalized normalization requires four full years for washout, training, validation, and reporting."
         if plan["personalized"]:
-            progress("Fitting listening curves and evaluating discovery cutoffs")
             periods = Periods(plan["washout"], plan["training"][0], plan["validation"], year)
             model_gaps = self.gaps + [
                 (year_boundary(candidate, zone), year_boundary(candidate + 1, zone))
@@ -119,9 +121,10 @@ class BrowserSession:
                 if candidate < year and candidate not in self.summary["fullYears"]
             ]
             model, baselines, cutoff, reason, _, cutoffs, _, _, curves = choose_model(
-                self.discovered, periods, config, early_end, model_gaps, plan["training"]
+                self.discovered, periods, config, early_end, model_gaps, plan["training"], progress
             )
         validation = None
+        diagnostics = None
         benchmarks = []
         if cutoff != 32:
             cutoff_date = date(year, 12, cutoff).isoformat()
@@ -157,6 +160,15 @@ class BrowserSession:
             status = "validated" if passed else "provisional"
             if not passed:
                 warnings.append("The historical validation is incomplete or did not meet the engine’s accuracy targets.")
+            _, _, development = split_development(self.discovered, periods, config, early_end, model_gaps, plan["training"])
+            predictors = [model, linear, next(predictor for predictor in baselines if predictor.name == "raw")]
+            diagnostics = dict(
+                validation=model_diagnostics(observed, predictors, config.lifecycle_days,
+                    lambda i, count: progress(f"Measuring validation accuracy ({i} of {count})")),
+                development=model_diagnostics(development, predictors, config.lifecycle_days,
+                    lambda i, count: progress(f"Measuring development accuracy ({i} of {count})")),
+                minimumDays=32 - cutoff, provisionalCutoff=not any(row["meets_tolerances"] for row in cutoffs),
+            )
         if year not in self.summary["fullYears"]:
             warnings.append("The selected year is incomplete in this export.")
             if status == "validated":
@@ -185,20 +197,36 @@ class BrowserSession:
         dashboard["benchmarks"] = benchmarks
         dashboard["carriedDiscoveries"] = sum(row["discovery_offset"] < 0 for row in review)
         dashboard["rankedDiscoveries"] = sum(row["normalized_rank"] is not None for row in review) if model else 0
-        dashboard["rankGains"] = sorted(
-            (dict(track=row["track"], artist=row["artist"], rank=row["normalized_rank"],
-                  gain=row["normalization_rank_displacement"],
-                  spotify_track_uri=representative_uri(by_id[row["canonical_track_id"]], observation_end))
-             for row in review if model and row["normalization_rank_displacement"]
-             and row["normalization_rank_displacement"] > 0),
-            key=lambda row: (-row["gain"], row["rank"]),
-        )[:RANK_GAIN_LIMIT]
+        dashboard["rankGainMinDays"] = RANK_GAIN_MIN_DAYS
+        candidates = sorted(
+            (row for row in review if (row["normalization_rank_displacement"] or 0) > 0),
+            key=lambda row: (-row["normalization_rank_displacement"], row["normalized_rank"]),
+        )
+        gains = (
+            dict(track=row["track"], artist=row["artist"], rank=row["normalized_rank"],
+                 gain=row["normalization_rank_displacement"], spotify_track_uri=representative_uri(track, observation_end))
+            for row in candidates
+            if has_rank_gain_history(track := by_id[row["canonical_track_id"]], observation_end, config.lifecycle_days)
+        )
+        dashboard["rankGains"] = list(islice(gains, RANK_GAIN_LIMIT))
+        progress("Summarizing listening patterns")
+        visualizations = visualization_data(self.tracks, year, observation_end, zone, self.start,
+                                            self.gaps, self.summary["fullYears"], plan)
+        visualizations["bias"] = {
+            "nov": discovery_points(early_review, by_id, early_end, zone),
+            "annual": discovery_points(review, by_id, observation_end, zone),
+        }
+        visualizations["diagnostics"] = diagnostics
+        self.explorer_windows = {
+            "nov": (early_end, early_raw, early_review),
+            "annual": (observation_end, raw, review),
+        }
         return dict(
             reportingYear=year, timezone=config.timezone, observationCutoff=observation_end,
             observedThrough=(observation_end - datetime.resolution).astimezone(zone).date(),
             discoveryCutoff=cutoff_date, discoveryCutoffLabel=cutoff_label(cutoff),
             engineVersion=__version__, modelVersion=digest(model.serialize())[:16] if model else None,
-            validationStatus=status, validation=validation, warnings=warnings,
+            validationStatus=status, validation=validation, warnings=warnings, visualizations=visualizations,
             eligibleDiscoveries=len(review),
             deferredDiscoveries=sum(t.discovery < observation_end
                                     and t.discovery.astimezone(zone).date().isoformat() >= cutoff_date
@@ -207,6 +235,21 @@ class BrowserSession:
                 dict(row, spotify_track_uri=representative_uri(by_id[row["canonical_track_id"]], observation_end))
                 for row in raw[:TOP_LIMIT]
             ] if not rows else [], dashboard=dashboard, rankingComparison=ranking_comparison,
+        )
+
+    def explore_track(self, track_id, cutoff):
+        end, raw, normalized = self.explorer_windows[cutoff]
+        track = next((track for track in self.discovered if track.id == track_id
+                      and track.discovery < end), None)
+        if track is None:
+            return None
+        estimates = next((row for row in normalized if row["canonical_track_id"] == track_id), {})
+        observed = next((row for row in raw if row["canonical_track_id"] == track_id), {})
+        return dict(
+            **track_history(track, end, self.config.zone, self.gaps),
+            spotifyUri=representative_uri(track, end), rawRank=observed.get("rank"),
+            normalizedRank=estimates.get("normalized_rank"), estimate=estimates.get("projected_first_year_trackplays"),
+            lower=estimates.get("lower_trackplays"), upper=estimates.get("upper_trackplays"),
         )
 
 
@@ -344,6 +387,18 @@ class BrowserSession:
             monthly=list(monthly.values()), artists=artists[:8], albums=albums[:8], lifecycle=lifecycle,
             importSummary=self.summary,
         )
+
+
+def has_rank_gain_history(track, end, lifecycle_days):
+    start = bisect_left(track.times, track.discovery)
+    stop = bisect_left(track.times, min(end, track.discovery + lifecycle_days * DAY))
+    days = set()
+    for event in islice(track.events, start, stop):
+        if event["is_trackplay"]:
+            days.add(event["reporting_date"])
+            if len(days) >= RANK_GAIN_MIN_DAYS:
+                return True
+    return False
 
 
 def representative_uri(track, end):

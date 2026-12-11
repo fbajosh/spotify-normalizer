@@ -47,22 +47,28 @@ def split_development(tracks, periods, config, available_end, gaps, training_yea
     return [t for t in training if t.discovery < boundary], [t for t in training if t.discovery >= boundary], selection
 
 
-def choose_model(tracks, periods, config, model_end, gaps, training_years=None):
+def choose_model(tracks, periods, config, model_end, gaps, training_years=None, progress=None):
+    progress = progress or (lambda _: None)
     zone, days = config.zone, config.lifecycle_days
+    progress("Selecting tracks for training, calibration, and evaluation")
     train, calibration, selection = split_development(tracks, periods, config, model_end, gaps, training_years)
     raw = Predictor("raw", [], [], days)
     linear = Predictor("linear_baseline", [], [], days)
     if len(train) < 2 or len(calibration) < 2:
         explanation = "Insufficient complete tracks for chronological fitting, calibration, and development evaluation."
         return None, [raw, linear], 32, explanation, [], [], [], [], []
+    progress(f"Fitting listening curves on {len(train):,} training tracks")
     models, empirical, typical = fit(train, config)
     empirical_model = Predictor("empirical", empirical, [], days)
-    for model in [*models, raw, linear, empirical_model]:
+    calibration_models = [*models, raw, linear, empirical_model]
+    for index, model in enumerate(calibration_models, 1):
+        progress(f"Calibrating prediction ranges ({index} of {len(calibration_models)})")
         calibrate(model, calibration, config.confidence)
     year = max(training_years) if training_years else periods.validation - 1
     obs_end = year_boundary(year + 1, zone)
     # Include late current-year discoveries for cutoff selection only if they cannot
     # be members of the independent validation cohort under any permissible cutoff.
+    progress(f"Preparing evaluation windows for {len(selection):,} tracks")
     end_to_end = evaluation_rows(selection, obs_end, days)
     window_rows = defaultdict(list)
     for track in selection:
@@ -70,7 +76,9 @@ def choose_model(tracks, periods, config, model_end, gaps, training_years=None):
         for obs in snapshots(track, days):
             window_rows[obs.age].append((obs, actual))
     model_results = []
-    for model in [*models, raw, linear]:
+    scoring_models = [*models, raw, linear]
+    for index, model in enumerate(scoring_models, 1):
+        progress(f"Scoring candidate models ({index} of {len(scoring_models)})")
         for daytime, rows in [("annual", end_to_end), *window_rows.items()]:
             model_results.append(dict(model=model.name, window=daytime, **score(rows, model)))
 
@@ -86,6 +94,7 @@ def choose_model(tracks, periods, config, model_end, gaps, training_years=None):
         annual, *by_window = results
         return annual["duration_mae"], mean(row["duration_mae"] for row in by_window)
 
+    progress("Selecting the models for trackplays and listening duration")
     play_model = max(models, key=aggregate)
     duration_model = min(models, key=duration_error)
     selected = MetricModels(play_model, duration_model)
@@ -97,7 +106,8 @@ def choose_model(tracks, periods, config, model_end, gaps, training_years=None):
     common = {t.id for t in selection if all(
         reporting_cohort(discovery_day(t, zone), cutoff) == year for cutoff in candidates
     )}
-    for cutoff in candidates:
+    for index, cutoff in enumerate(candidates, 1):
+        progress(f"Checking discovery cutoffs ({index} of {len(candidates)})")
         cohort = in_cohort(selection, year, cutoff, zone)
         eligible = {t.id for t in cohort}
         calendar = [t for t in selection if discovery_day(t, zone).year == year]
