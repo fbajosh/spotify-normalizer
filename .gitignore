@@ -1,3 +1,9 @@
 .DS_Store
 raw_input/
 personal_output/
+personal_outputs/
+__pycache__/
+.venv/
+docs/appmogged.md
+docs/alluvial.md
+docs/viz.md
